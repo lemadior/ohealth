@@ -290,7 +290,9 @@ abstract class LegalEntity extends Component
             ['knedp', 'keyContainer', 'password']
         ));
 
-        Log::info('Legal Entity Success SOURCE DATA', $data);
+        if (app()->isLocal()) {
+            Log::info('Legal Entity Success SOURCE DATA', $data);
+        }
 
         try {
             $base64Data = signatureService()->signData(
@@ -331,7 +333,9 @@ abstract class LegalEntity extends Component
             $data['employee_id'] = $this->legalEntityForm->owner['employee_id'];
         }
 
-        Log::info('Legal Entity Success RESPONSE', $response); // TODO: Important! Delete after testing!!!
+        if (app()->isLocal()) {
+            Log::info('Legal Entity Success RESPONSE', $response);
+        }
 
         try {
             $response = $this->validateResponse($response);

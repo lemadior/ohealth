@@ -125,6 +125,45 @@ class CreateLegalEntity extends LegalEntity
         Cache::put($this->stepCacheKey, $this->steps, now()->days(90));
     }
 
+    /**
+     * Only the "Next" button will save the entered data, so everything changed in the fields
+     * after the last "Next" click is dropped and the form is restored from the cache.
+     *
+     * @return void
+     */
+    private function discardUnsavedChanges(): void
+    {
+        if (!Cache::has($this->entityCacheKey)) {
+            return;
+        }
+
+        $this->legalEntityForm->reset([
+            'type',
+            'edrpou',
+            'phones',
+            'website',
+            'email',
+            'accreditation',
+            'license',
+            'archive',
+            'beneficiary',
+            'receiverFundsCode',
+        ]);
+
+        $this->setLegalEntity();
+
+        $this->address = [
+            'country' => Address::DEFAULT_COUNTRY,
+            'type' => Address::DEFAULT_TYPE
+        ];
+
+        $this->mergeAddress($this->convertArrayKeysToCamelCase($this->legalEntity->toArray())['address'] ?? []);
+
+        $this->setOwnerFromCache();
+
+        $this->getCurrentStepFromCache();
+    }
+
     private function saveFormRawData(): void
     {
         if ($this->checkOwnerChanges()) {
@@ -510,6 +549,8 @@ class CreateLegalEntity extends LegalEntity
 
     public function createLegalEntity(string $keyContainer = '', string $password = '')
     {
+        $this->discardUnsavedChanges();
+
         $this->legalEntityForm->useSigningSecrets($keyContainer, $password);
         $this->stepSignificancy();
 
