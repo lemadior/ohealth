@@ -5,11 +5,11 @@ declare(strict_types=1);
 namespace App\Classes\eHealth\Api;
 
 use App\Models\User;
+use App\Models\Role;
 use App\Models\LegalEntity;
 use App\Classes\eHealth\Request;
 use App\Classes\eHealth\Exceptions\ApiException;
 use Illuminate\Support\Facades\Session;
-use Spatie\Permission\Models\Role;
 
 class EmployeeApi
 {

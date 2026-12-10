@@ -4,18 +4,19 @@ declare(strict_types=1);
 
 namespace App\Jobs;
 
+use App\Classes\eHealth\EHealth;
+use App\Classes\eHealth\EHealthResponse;
 use App\Core\Arr;
 use App\Core\EHealthJob;
+use App\Listeners\Synchronization\FirstLoginSyncChain;
 use App\Models\LegalEntity;
 use App\Models\LegalEntityType;
-use App\Classes\eHealth\EHealth;
 use App\Repositories\Repository;
-use Illuminate\Support\Facades\Auth;
 use GuzzleHttp\Promise\PromiseInterface;
-use App\Classes\eHealth\EHealthResponse;
-use Spatie\Permission\PermissionRegistrar;
 use Illuminate\Queue\Middleware\RateLimited;
-use App\Listeners\Synchronization\FirstLoginSyncChain;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
+use Spatie\Permission\PermissionRegistrar;
 
 /**
  * This job is responsible for finalizing a full synchronization operation between different data sources
@@ -78,8 +79,12 @@ class LegalEntityDetailsSync extends EHealthJob
         $this->legalEntity->fill($data);
         $this->legalEntity->type()->associate($type);
 
-        // Save or update the object in the database
-        $this->legalEntity->save();
+        // Save the legal entity and replace reorganized doctor roles in a single transaction.
+        $doctorRolesChanged = DB::transaction(function (): bool {
+            $this->legalEntity->save();
+
+            return Repository::legalEntity()->replaceReorganizedDoctorRoles($this->legalEntity);
+        });
 
         Repository::address()->syncAddresses($this->legalEntity, $addressData);
 
@@ -92,7 +97,7 @@ class LegalEntityDetailsSync extends EHealthJob
             Repository::legalEntity()->saveLicense($license, $this->legalEntity, preserveEmptyActivity: false);
         }
 
-        if ($data['status'] !== $oldStatus || $this->legalEntity->legal_entity_type_id !== $oldTypeId) {
+        if ($doctorRolesChanged || $data['status'] !== $oldStatus || $this->legalEntity->legal_entity_type_id !== $oldTypeId) {
             cache()->memo()->forget('le_type:' . $this->legalEntity->id);
             cache()->memo()->forget('allowed_permissions:' . $this->legalEntity->id . ':ehealth');
 

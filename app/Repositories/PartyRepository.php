@@ -17,6 +17,7 @@ class PartyRepository
     public function syncUserEmployeesAndRoles(Party $party, LegalEntity $legalEntity): void
     {
         $isLegalEntityCanBeReorganized = $legalEntity->type->name  === LegalEntity::TYPE_PRIMARY_CARE || $legalEntity->type->name === LegalEntity::TYPE_OUTPATIENT;
+        $isLimitedDoctorRoleAvailable = $legalEntity->isLimitedDoctorRoleAvailable();
 
         $partyEmployees = Employee::getEmployeesForParty(legalEntityId: $legalEntity->id, partyId: $party->id)->get();
 
@@ -47,17 +48,20 @@ class PartyRepository
         $employeesCandidatesToSync = [];
         $usersToSync = $partyUsers->pluck('id')->all();
 
-        $guards = collect(array_keys((array) config('auth.guards')))->values();
+        $guards = activeGuards();
         $savedGuard = Auth::getDefaultDriver();
         $loginedRole = Session::get('single_role_login');
 
         // REORGANIZATION_OWNER is an access role; the underlying employee remains OWNER.
-        $loginedEmployeeType = $loginedRole === Role::REORGANIZATION_OWNER->value
-            ? Role::OWNER->value
-            : $loginedRole;
+        $loginedEmployeeType = match ($loginedRole) {
+            Role::REORGANIZATION_OWNER->value => Role::OWNER->value,
+            Role::DOCTOR_LIMITED->value => $isLimitedDoctorRoleAvailable ? Role::DOCTOR->value : null,
+            default => $loginedRole
+        };
 
         $loginedEmployee = $loginedEmployeeType
             ? $partyEmployees->first(fn (Employee $employee) => $employee->employeeType === $loginedEmployeeType
+                && (!$isLimitedDoctorRoleAvailable || $loginedEmployeeType !== Role::DOCTOR->value || $employee->isActive)
                 && ($loginedEmployeeType !== Role::OWNER->value || $employee->userId === Auth::id()))
             : null;
 
@@ -89,7 +93,9 @@ class PartyRepository
             $availRoles = $partyEmployees->filter(fn(Employee $employee) => $employee->employeeType === Role::OWNER->value
                 ? $employee->userId === $user->id
                 : $employee->isCreatedAtOrAfter($user->insertedAt))
-                ->map(fn(Employee $employee) => $employee->employeeType)
+                ->map(fn (Employee $employee) => $isLimitedDoctorRoleAvailable && $employee->isActive && $employee->employeeType === Role::DOCTOR->value
+                    ? Role::DOCTOR_LIMITED->value
+                    : $employee->employeeType)
                 ->unique()
                 ->values()
                 ->all();
@@ -120,7 +126,11 @@ class PartyRepository
                     )
                 );
 
-                $newRoles = array_unique(array_merge($newRoles, [$loginedRole]));
+                $newRoles[] = $isLimitedDoctorRoleAvailable && $loginedEmployeeType === Role::DOCTOR->value
+                    ? Role::DOCTOR_LIMITED->value
+                    : $loginedRole;
+
+                $newRoles = array_unique($newRoles);
 
                 // Preserve the alias when the logged-in OWNER changed email.
                 if ($loginedRole === Role::OWNER->value) {
@@ -140,7 +150,7 @@ class PartyRepository
                     $oldRoles->where('guard_name', $guard)->pluck('name')->all()
                 ));
 
-                if (empty($rolesToAssign)) {
+                if ($rolesToAssign === []) {
                     continue;
                 }
 

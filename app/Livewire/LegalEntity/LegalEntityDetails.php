@@ -19,6 +19,7 @@ use Illuminate\Bus\BatchRepository;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use App\Enums\LegalEntity\EdrStates;
 use Illuminate\Support\Facades\Crypt;
 use App\Repositories\PhoneRepository;
@@ -383,7 +384,11 @@ class LegalEntityDetails extends LegalEntityComponent
             // Set accreditation and archive to null concerns on the stored data in the DB table
             $legalEntityData = $this->filterUnprovidedFields($legalEntityData, $this->legalEntityForm->toArray());
 
-            $this->modifyLegalEntity($legalEntityData);
+            $doctorRolesChanged = DB::transaction(function () use ($legalEntityData): bool {
+                $this->modifyLegalEntity($legalEntityData);
+
+                return Repository::legalEntity()->replaceReorganizedDoctorRoles($this->legalEntity);
+            });
 
             $this->legalEntityForm->fromUpdate($this->legalEntity);
         } catch (EHealthResponseException $err) {
@@ -414,13 +419,14 @@ class LegalEntityDetails extends LegalEntityComponent
 
         $messages = [__('forms.sync_successfull')];
 
-        if ($legalEntityData['data']['status'] !== $oldStatus || $this->legalEntity->legal_entity_type_id !== $oldTypeId) {
+        if ($doctorRolesChanged || $legalEntityData['data']['status'] !== $oldStatus || $this->legalEntity->legal_entity_type_id !== $oldTypeId) {
             Log::channel('e_health_warnings')->warning(
-                static::class . ': [syncLegalEntity]: Legal Entity type changed',
+                static::class . ': [syncLegalEntity]: Legal entity status, type or doctor roles changed',
                 [
                     'legal_entity_uuid' => $this->legalEntity->uuid,
                     'old_status' => $oldStatus,
                     'new_status' => $legalEntityData['data']['status'],
+                    'doctor_roles_changed' => $doctorRolesChanged
                 ]
             );
 

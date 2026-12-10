@@ -9,6 +9,7 @@ use App\Enums\Status;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Database\Eloquent\Attributes\Scope;
 use Illuminate\Database\Eloquent\Builder;
 use Spatie\Permission\Models\Role as SpatieRole;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
@@ -111,6 +112,21 @@ class Role extends SpatieRole
 
             return $role;
         });
+    }
+
+    /**
+     * Scope to the roles shared by all legal entities and the roles of the given legal entity.
+     *
+     * @param  Builder  $query
+     * @param  int  $legalEntityId
+     * @return Builder
+     */
+    #[Scope]
+    protected function availableForLegalEntity(Builder $query, int $legalEntityId): Builder
+    {
+        return $query->where(
+            fn (Builder $query) => $query->whereNull('legal_entity_id')->orWhere('legal_entity_id', $legalEntityId)
+        );
     }
 
     /**

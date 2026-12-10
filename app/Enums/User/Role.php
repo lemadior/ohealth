@@ -15,6 +15,7 @@ enum Role: string
     case REORGANIZATION_OWNER = 'REORGANIZATION_OWNER';
     case ADMIN = 'ADMIN';
     case DOCTOR = 'DOCTOR';
+    case DOCTOR_LIMITED = 'DOCTOR_LIMITED';
     case HR = 'HR';
     case SPECIALIST = 'SPECIALIST';
     case ASSISTANT = 'ASSISTANT';
@@ -32,6 +33,7 @@ enum Role: string
             self::REORGANIZATION_OWNER => __('users.role.REORGANIZATION_OWNER'),
             self::ADMIN => __('users.role.ADMIN'),
             self::DOCTOR => __('users.role.DOCTOR'),
+            self::DOCTOR_LIMITED => __('users.role.DOCTOR_LIMITED'),
             self::HR => __('users.role.HR'),
             self::SPECIALIST => __('users.role.SPECIALIST'),
             self::ASSISTANT => __('users.role.ASSISTANT'),

@@ -45,6 +45,7 @@ class DeclarationActiveEmployeeTest extends TestCase
     protected SQLiteConnection $connection;
     protected LegalEntity $legalEntity;
     protected User $user;
+    protected Role $doctorRole = Role::DOCTOR;
 
     protected function setUp(): void
     {
@@ -98,7 +99,10 @@ class DeclarationActiveEmployeeTest extends TestCase
         $this->user = Mockery::mock(User::class)->makePartial();
         $this->user->setRawAttributes(['id' => 1, 'party_id' => 101]);
         $this->user->setRelation('party', (new Party())->forceFill(['id' => 101]));
-        $this->user->shouldReceive('hasAllowedRole')->andReturnUsing(fn ($roles): bool => $roles === Role::DOCTOR);
+        $this->user->shouldReceive('hasRole')->with(Role::DOCTOR_LIMITED)
+            ->andReturnUsing(fn (): bool => $this->doctorRole === Role::DOCTOR_LIMITED);
+        $this->user->shouldReceive('hasAllowedRole')
+            ->andReturnUsing(fn ($roles): bool => $roles === Role::DOCTOR && $this->doctorRole === Role::DOCTOR);
         $this->user->shouldReceive('cannot')->with('sync', Declaration::class)->andReturnFalse();
         $this->user->shouldReceive('notify')->andReturnNull();
         Auth::shouldReceive('user')->andReturn($this->user);
@@ -166,6 +170,7 @@ class DeclarationActiveEmployeeTest extends TestCase
             foreach (self::employeeCases() as $name => $case) {
                 $cases[$caller . ' / ' . $name] = [$caller, ...$case];
             }
+            $cases[$caller . ' / limited doctor'] = [$caller, 'REORGANIZED', 'REORGANIZED', true, true, Role::DOCTOR_LIMITED];
         }
 
         return $cases;
@@ -177,8 +182,10 @@ class DeclarationActiveEmployeeTest extends TestCase
         string $legalEntityStatus,
         string $employeeStatus,
         bool $isActive,
-        bool $eligible
+        bool $eligible,
+        Role $doctorRole = Role::DOCTOR
     ): void {
+        $this->doctorRole = $doctorRole;
         $this->configureEmployee($legalEntityStatus, $employeeStatus, $isActive);
         $apiClass = $caller === 'requests' ? DeclarationRequestApi::class : DeclarationApi::class;
         $api = Mockery::mock($apiClass);
@@ -220,6 +227,19 @@ class DeclarationActiveEmployeeTest extends TestCase
         } else {
             $this->index()->sync();
         }
+    }
+
+    public function test_declaration_details_sync_is_limited_to_the_doctors_own_records(): void
+    {
+        $this->doctorRole = Role::DOCTOR_LIMITED;
+        $this->configureEmployee('REORGANIZED', 'REORGANIZED', true);
+        $this->connection->table('declarations')->insert([
+            ['id' => 1, 'employee_id' => 16, 'legal_entity_id' => 1, 'status' => 'ACTIVE'],
+            ['id' => 2, 'employee_id' => 17, 'legal_entity_id' => 1, 'status' => 'ACTIVE'],
+            ['id' => 3, 'employee_id' => 15, 'legal_entity_id' => 2, 'status' => 'ACTIVE'],
+        ]);
+
+        $this->assertSame([1], Declaration::forSyncBy($this->user, $this->legalEntity)->pluck('id')->all());
     }
 
     #[DataProvider('employeeCases')]

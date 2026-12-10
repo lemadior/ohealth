@@ -5,9 +5,8 @@ declare(strict_types=1);
 namespace App\Jobs;
 
 use App\Core\EHealthJob;
-use App\Enums\User\Role;
 use App\Models\LegalEntity;
-use App\Models\Employee\Employee;
+use App\Models\Declaration;
 use App\Classes\eHealth\EHealth;
 use App\Repositories\Repository;
 use GuzzleHttp\Promise\PromiseInterface;
@@ -34,12 +33,8 @@ class DeclarationsSync extends EHealthJob
     {
         $query = ['page' => $this->page, 'legal_entity_id' => $this->legalEntity->uuid];
 
-        if ($this->user->hasAllowedRole(Role::DOCTOR) && !$this->user->hasAllowedRole([Role::OWNER, Role::REORGANIZATION_OWNER, Role::ADMIN])) {
-            $query['employee_id'] = Employee::forParty($this->user->partyId)
-                ->filterByLegalEntityId($this->legalEntity->id)
-                ->doctor()
-                ->active($this->legalEntity)
-                ->firstOrFail()->uuid;
+        if (Declaration::restrictsToOwnRecords($this->user)) {
+            $query['employee_id'] = Declaration::ownDoctorEmployeeUuid($this->user, $this->legalEntity);
         }
 
         return EHealth::declaration()->withToken($token)->getMany(query: $query, groupByEntities: true);

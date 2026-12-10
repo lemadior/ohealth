@@ -29,13 +29,12 @@
         "unary_operator_spaces": true,
         "phpdoc_align": {
             "align": "left",
-            "spacing": {"param": 2}
+            "spacing": { "param": 2 }
         },
         "phpdoc_separation": {
-            "groups": [
-                ["param", "return", "throws"]
-            ]
+            "groups": [["param", "return", "throws"]]
         },
-        "Pint/laravel_blade": true
+        "Pint/laravel_blade": true,
+        "trailing_comma_in_multiline": false
     }
 }

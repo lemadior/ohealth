@@ -4,55 +4,55 @@ declare(strict_types=1);
 
 namespace App\Livewire\Declaration;
 
-use Throwable;
-use Exception;
-use App\Core\Arr;
-use App\Models\User;
-use Livewire\Component;
-use App\Enums\User\Role;
-use App\Enums\JobStatus;
-use Illuminate\View\View;
-use Illuminate\Bus\Batch;
-use App\Traits\FormTrait;
-use App\Models\Declaration;
-use App\Models\LegalEntity;
-use Illuminate\Support\Str;
-use Livewire\WithPagination;
-use App\Models\Person\Person;
-use App\Jobs\DeclarationsSync;
-use App\Jobs\DeclarationRequestsSync;
-use App\Repositories\Repository;
 use App\Classes\eHealth\EHealth;
+use App\Core\Arr;
 use App\Enums\Declaration\Channel;
-use App\Enums\Declaration\Status;
+use App\Enums\Declaration\ReorganizedStatus;
 use App\Enums\Declaration\RequestStatus;
-use App\Models\Employee\Employee;
-use Livewire\Attributes\Computed;
+use App\Enums\Declaration\Status;
+use App\Enums\JobStatus;
+use App\Enums\Status as EntityStatus;
+use App\Enums\User\Role;
+use App\Exceptions\EHealth\EHealthConnectionException;
+use App\Exceptions\EHealth\EHealthException;
 use App\Jobs\ConfidantPersonSync;
+use App\Jobs\DeclarationRequestsSync;
+use App\Jobs\DeclarationsSync;
 use App\Jobs\PersonAuthMethodSync;
+use App\Models\Declaration;
 use App\Models\DeclarationRequest;
+use App\Models\Employee\Employee;
+use App\Models\LegalEntity;
+use App\Models\Person\Person;
+use App\Models\User;
+use App\Notifications\DeclarationSyncCompleted;
+use App\Notifications\SyncNotification;
+use App\Repositories\Repository;
+use App\Traits\BatchLegalEntityQueries;
+use App\Traits\FormTrait;
+use Exception;
+use Illuminate\Bus\Batch;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Auth;
-use App\Enums\Status as EntityStatus;
-use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Session;
-use App\Notifications\SyncNotification;
-use App\Traits\BatchLegalEntityQueries;
-use Illuminate\Database\Eloquent\Builder;
-use App\Exceptions\EHealth\EHealthException;
-use App\Enums\Declaration\ReorganizedStatus;
-use Illuminate\Pagination\LengthAwarePaginator;
-use App\Notifications\DeclarationSyncCompleted;
-use App\Exceptions\EHealth\EHealthConnectionException;
+use Illuminate\Support\Str;
+use Illuminate\View\View;
+use Livewire\Attributes\Computed;
+use Livewire\Component;
+use Livewire\WithPagination;
+use Throwable;
 
 class DeclarationIndex extends Component
 {
     use BatchLegalEntityQueries;
-    use WithPagination;
     use FormTrait;
+    use WithPagination;
 
     protected const string BATCH_NAME = 'DeclarationsSync';
     protected const string SUB_BATCH_NAME = 'DeclarationDetailsSync';
@@ -192,11 +192,11 @@ class DeclarationIndex extends Component
         $declarationSync = $this->isEntitySyncIsInProgress($this->syncStatus);
 
         // Return true if either sync is in progress
-        return $legalEntitySync ||
-            $declarationSync ||
-            $divisionSync ||
-            $healthCareServiceSync ||
-            $employeeSync;
+        return $legalEntitySync
+            || $declarationSync
+            || $divisionSync
+            || $healthCareServiceSync
+            || $employeeSync;
     }
 
     public function boot(): void
@@ -308,10 +308,11 @@ class DeclarationIndex extends Component
         $searchByName = Str::squish($this->searchByName);
         $searchByNumber = trim($this->searchByNumber);
         $doctorFilter = $this->doctorFilter;
+        // If user logined only as Doctor
+        $onlyOwnDeclarations = Declaration::restrictsToOwnRecords($user);
 
         // Pending filters must not expose another doctor's declarations before a search.
-        if (!$this->isFiltersApplied && $user->hasAllowedRole(Role::DOCTOR)
-            && !$user->hasAllowedRole([Role::OWNER, Role::REORGANIZATION_OWNER, Role::ADMIN])) {
+        if (!$this->isFiltersApplied && $onlyOwnDeclarations) {
             $doctorFilter = $this->ownEmployeeUuids;
         }
 
@@ -346,21 +347,21 @@ class DeclarationIndex extends Component
             ])
                 ->where(function (Builder $query) use ($user, $employeePool, $canSearchAllDoctors): void {
                     // Current-entity declarations are available in every status, subject to the user's access.
-                    $query->where(fn (Builder $currentQuery) => $currentQuery->filterByLegalEntityId(legalEntity()->id)
+                    $query->where(fn(Builder $currentQuery) => $currentQuery->filterByLegalEntityId(legalEntity()->id)
                         ->when(
                             !$user->hasAllowedRole([Role::OWNER, Role::REORGANIZATION_OWNER, Role::ADMIN]) && !$canSearchAllDoctors,
-                            fn (Builder $employeeQuery) => $employeeQuery->forEmployees($employeePool)
+                            fn(Builder $employeeQuery) => $employeeQuery->forEmployees($employeePool)
                         ));
 
                     // A matching current doctor sees only ACTIVE predecessor declarations belonging to their own party.
                     if ($user->hasAllowedRole(Role::DOCTOR) && !empty($this->ownEmployeeUuids)) {
-                        $query->orWhere(fn (Builder $oldQuery) => $oldQuery->where('status', Status::ACTIVE)
-                            ->whereHas('reorganizedEmployeeDeclaration', fn (Builder $reorganizationQuery) => $reorganizationQuery
+                        $query->orWhere(fn(Builder $oldQuery) => $oldQuery->where('status', Status::ACTIVE)
+                            ->whereHas('reorganizedEmployeeDeclaration', fn(Builder $reorganizationQuery) => $reorganizationQuery
                                 ->hasConnectionTo(legalEntity())
                                 ->where('party_id', $user->partyId)));
                     }
                 })
-                ->when(!empty($doctorFilter), fn (Builder $query) => $query->forEmployees($selectedEmployeeIds))
+                ->when(!empty($doctorFilter), fn(Builder $query) => $query->forEmployees($selectedEmployeeIds))
                 ->get()
                 ->each->setAttribute('type', 'declaration');
         }
@@ -390,7 +391,7 @@ class DeclarationIndex extends Component
             ->keyBy('id');
 
         $allItems->each(
-            static fn (Declaration|DeclarationRequest $item) => $item->setRelation(
+            static fn(Declaration|DeclarationRequest $item) => $item->setRelation(
                 'employee',
                 $employees->get($item->employee_id)
             )
@@ -400,7 +401,7 @@ class DeclarationIndex extends Component
             // Filter by type
             if (!empty($this->typeFilter)) {
                 $allItems = $allItems->filter(
-                    fn (DeclarationRequest|Declaration $item) => \in_array($item->type, $this->typeFilter, true)
+                    fn(DeclarationRequest|Declaration $item) => \in_array($item->type, $this->typeFilter, true)
                 );
             }
 
@@ -483,7 +484,7 @@ class DeclarationIndex extends Component
         // The newest first. A declaration is dated by the moment eHealth created it, because the local timestamp
         // only tells when the synchronisation brought it in and is the same for a whole batch of them.
         $allItems = $allItems
-            ->sortByDesc(static fn (Declaration|DeclarationRequest $item): string
+            ->sortByDesc(static fn(Declaration|DeclarationRequest $item): string
                 => (string) ($item->insertedAt ?? $item->createdAt))
             ->values();
 
@@ -518,8 +519,8 @@ class DeclarationIndex extends Component
         $legalEntity = legalEntity();
 
         if (
-            $legalEntity->status === EntityStatus::REORGANIZED->value &&
-            !$legalEntity->employees()->where('status', EntityStatus::REORGANIZED->value)->exists()
+            $legalEntity->status === EntityStatus::REORGANIZED->value
+            && !$legalEntity->employees()->where('status', EntityStatus::REORGANIZED->value)->exists()
         ) {
             Session::flash('error', __('forms.errors.sync_reorg_declarations_cannot_start'));
 
@@ -558,12 +559,8 @@ class DeclarationIndex extends Component
         // Get declarations from eHealth filtered by legal entity
         $query = ['legal_entity_id' => $legalEntity->uuid];
 
-        if ($user->hasAllowedRole(Role::DOCTOR) && !$user->hasAllowedRole([Role::OWNER, Role::REORGANIZATION_OWNER, Role::ADMIN])) {
-            $query['employee_id'] = Employee::forParty($user->partyId)
-                ->filterByLegalEntityId($legalEntity->id)
-                ->doctor()
-                ->active($legalEntity)
-                ->firstOrFail()->uuid;
+        if (Declaration::restrictsToOwnRecords($user)) {
+            $query['employee_id'] = Declaration::ownDoctorEmployeeUuid($user, $legalEntity);
         }
 
         try {
@@ -660,12 +657,12 @@ class DeclarationIndex extends Component
             $batchName = $this->baseBatchName($batch->name);
 
             if (
-                $batchName === self::BATCH_NAME ||
-                $batchName === self::SUB_BATCH_NAME ||
-                $batchName === self::DEPENDENT_BATCH_NAME ||
-                $batchName === DeclarationRequestsSync::BATCH_NAME ||
-                $batchName === ConfidantPersonSync::BATCH_NAME ||
-                $batchName === PersonAuthMethodSync::BATCH_NAME
+                $batchName === self::BATCH_NAME
+                || $batchName === self::SUB_BATCH_NAME
+                || $batchName === self::DEPENDENT_BATCH_NAME
+                || $batchName === DeclarationRequestsSync::BATCH_NAME
+                || $batchName === ConfidantPersonSync::BATCH_NAME
+                || $batchName === PersonAuthMethodSync::BATCH_NAME
             ) {
                 Log::info('Resuming Declaration sync batch: ' . $batch->name . ' id: ' . $batch->id);
 
@@ -674,7 +671,7 @@ class DeclarationIndex extends Component
                     $user,
                     $encryptedToken,
                     legalEntity(),
-                    fn () => legalEntity()?->setEntityStatus(JobStatus::PROCESSING, LegalEntity::ENTITY_DECLARATION)
+                    fn() => legalEntity()?->setEntityStatus(JobStatus::PROCESSING, LegalEntity::ENTITY_DECLARATION)
                 )) {
                     return true;
                 }
@@ -905,10 +902,10 @@ class DeclarationIndex extends Component
         return Employee::with('party:id,last_name,first_name')
             ->doctor()
             ->filterByLegalEntityId(legalEntity()->id)
-            ->where(fn (Builder $query) => $query->whereHas('declarations')
+            ->where(fn(Builder $query) => $query->whereHas('declarations')
                 ->orWhereIn('uuid', $this->ownEmployeeUuids))
             ->get(['id', 'uuid', 'party_id', 'position'])
-            ->map(fn (Employee $doctor) => [
+            ->map(fn(Employee $doctor) => [
                 'id' => $doctor->id,
                 'uuid' => $doctor->uuid,
                 'fullName' => trim(

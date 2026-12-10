@@ -13,11 +13,13 @@ use App\Livewire\Auth\Login;
 use App\Livewire\Auth\LoginDev;
 use App\Models\Employee\Employee;
 use App\Models\LegalEntity;
+use App\Models\LegalEntityType;
 use App\Models\Permission;
 use App\Models\Relations\Party;
 use App\Models\Role;
 use App\Models\User;
 use App\Repositories\PartyRepository;
+use App\Repositories\Repository;
 use GuzzleHttp\Psr7\Response as PsrResponse;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Http\Client\Request as HttpRequest;
@@ -77,6 +79,135 @@ class CombinedRolesLoginTest extends TestCase
             'only web roles exist' => [['web' => $all]],
             'only eHealth roles exist' => [['ehealth' => $all]],
             'eHealth is missing ASSISTANT' => [['web' => $all, 'ehealth' => ['OWNER', 'RECEPTIONIST', 'REORGANIZATION_OWNER']]],
+        ];
+    }
+
+    #[DataProvider('doctorUserLinks')]
+    public function test_reorganized_doctor_logs_in_with_limited_scopes(bool $linkedThroughPivot): void
+    {
+        [$entity, , $user, $employees] = $this->fixture([]);
+        $employees[1]->update(['employee_type' => 'DOCTOR']);
+        if ($linkedThroughPivot) {
+            $employees[1]->update(['user_id' => null]);
+        } else {
+            $employees[1]->users()->detach($user->id);
+        }
+        $limitedType = LegalEntityType::firstOrCreate(['name' => LegalEntity::TYPE_MSP_LIMITED]);
+        $limitedScopes = ['declaration:read', 'declaration_request:read', 'person:read'];
+        $roleScopes = [
+            'DOCTOR' => [...$limitedScopes, 'person_verification:write'],
+            'DOCTOR_LIMITED' => $limitedScopes,
+        ];
+        config([
+            'ehealth.roles.DOCTOR_LIMITED' => $limitedScopes,
+            'ehealth.api.callback_prod' => true,
+            'ehealth.api.domain' => 'https://ehealth.example.test',
+        ]);
+
+        $permissionIds = [];
+        foreach (['web', 'ehealth'] as $guard) {
+            Auth::shouldUse($guard);
+            foreach ($roleScopes as $name => $scopes) {
+                $role = Role::findOrCreate($name, $guard);
+                $permissions = collect($scopes)->map(fn (string $scope) => Permission::findOrCreate($scope, $guard));
+                $role->syncPermissions($permissions);
+                $permissionIds = [...$permissionIds, ...$permissions->pluck('id')->all()];
+            }
+            $user->assignRole('DOCTOR');
+            $user->syncPermissions(['person_verification:write']);
+        }
+
+        $legacyApiRole = Role::findOrCreate('DOCTOR', 'api');
+        DB::table('model_has_roles')->insert([
+            'role_id' => $legacyApiRole->id,
+            'model_type' => $user->getMorphClass(),
+            'model_id' => $user->id,
+            'legal_entity_id' => $entity->id,
+        ]);
+
+        $limitedType->permissions()->sync(array_unique($permissionIds));
+        $this->assertFalse(Repository::legalEntity()->replaceReorganizedDoctorRoles($entity));
+        $entity->update(['status' => 'REORGANIZED']);
+        $this->assertTrue(Repository::legalEntity()->replaceReorganizedDoctorRoles($entity));
+        $this->assertFalse(Repository::legalEntity()->replaceReorganizedDoctorRoles($entity));
+        $this->assertEqualsCanonicalizing($limitedScopes, explode(' ', $user->fresh()->getScopes()));
+
+        Event::fake([EHealthUserLogin::class]);
+        Session::put(config('ehealth.api.auth_ehealth'), $user->id);
+        Session::put('selected_legal_entity_uuid_for_ehealth', $entity->uuid);
+        Session::put('logined_guard', 'ehealth');
+        Session::put('mis_2fa', ['user_id' => $user->id, 'verified_at' => now()->toIso8601String()]);
+        Http::fake(['*' => Http::response(['data' => [
+            'value' => 'test-token', 'user_id' => $user->uuid, 'expires_at' => now()->addHour()->timestamp,
+            'details' => ['client_id' => $entity->uuid, 'refresh_token' => 'test-refresh', 'scope' => implode(' ', $limitedScopes)],
+        ]])]);
+
+        $response = new EHealthLoginController()(Request::create('/ehealth/oauth', 'GET', ['code' => 'test-code']));
+
+        $this->assertSame(route('dashboard', [$entity]), $response->getTargetUrl());
+        $user = $user->fresh();
+        foreach (['web', 'ehealth'] as $guard) {
+            $this->assertTrue($user->hasRole('DOCTOR_LIMITED', $guard));
+            $this->assertFalse($user->hasRole('DOCTOR', $guard));
+        }
+        $this->assertTrue($user->hasRole('DOCTOR', 'api'));
+        $this->assertFalse($user->hasRole('DOCTOR_LIMITED', 'api'));
+        $this->assertTrue($user->hasAllowedRole('DOCTOR_LIMITED'));
+        $this->assertEqualsCanonicalizing($limitedScopes, app(TokenStorage::class)->getTokenScopes());
+        $this->assertFalse($user->can('declaration_request:write'));
+        $this->assertFalse($user->can('person_verification:write'));
+        Http::assertSent(function (HttpRequest $request) use ($limitedScopes): bool {
+            $requested = explode(' ', $request['token']['scope']);
+
+            return count($requested) === count($limitedScopes) && array_diff($requested, $limitedScopes) === [];
+        });
+    }
+
+    public static function doctorUserLinks(): array
+    {
+        return [
+            'direct employee link' => [false],
+            'employee_users link' => [true],
+        ];
+    }
+
+    public function test_reorganization_replaces_the_role_of_an_active_reorganized_doctor(): void
+    {
+        [$entity, , $user, $employees] = $this->fixture([]);
+        $employees[1]->update(['employee_type' => 'DOCTOR', 'status' => 'REORGANIZED']);
+        Role::findOrCreate('DOCTOR', 'ehealth');
+        Role::findOrCreate('DOCTOR_LIMITED', 'ehealth');
+        $user->assignRole('DOCTOR');
+        $entity->update(['status' => 'REORGANIZED']);
+
+        $this->assertTrue(Repository::legalEntity()->replaceReorganizedDoctorRoles($entity));
+        $user = $user->fresh();
+        $this->assertTrue($user->hasRole('DOCTOR_LIMITED', 'ehealth'));
+        $this->assertFalse($user->hasRole('DOCTOR', 'ehealth'));
+    }
+
+    #[DataProvider('ineligibleDoctorEmployees')]
+    public function test_reorganization_preserves_roles_for_ineligible_doctors(string $status, bool $isActive): void
+    {
+        [$entity, , $user, $employees] = $this->fixture([]);
+        $employees[1]->update(['employee_type' => 'DOCTOR', 'status' => $status, 'is_active' => $isActive]);
+        Role::findOrCreate('DOCTOR', 'ehealth');
+        Role::findOrCreate('DOCTOR_LIMITED', 'ehealth');
+        $user->assignRole('DOCTOR');
+        $entity->update(['status' => 'REORGANIZED']);
+
+        $this->assertFalse(Repository::legalEntity()->replaceReorganizedDoctorRoles($entity));
+        $user = $user->fresh();
+        $this->assertTrue($user->hasRole('DOCTOR', 'ehealth'));
+        $this->assertFalse($user->hasRole('DOCTOR_LIMITED', 'ehealth'));
+    }
+
+    public static function ineligibleDoctorEmployees(): array
+    {
+        return [
+            'inactive approved employee' => ['APPROVED', false],
+            'inactive reorganized employee' => ['REORGANIZED', false],
+            'dismissed employee' => ['DISMISSED', true],
         ];
     }
 
@@ -243,7 +374,8 @@ class CombinedRolesLoginTest extends TestCase
             foreach (self::ROLE_SCOPES as $roleName => $scope) {
                 $permission = Permission::findOrCreate($scope, $guard);
                 $permission->legalEntityTypes()->syncWithoutDetaching([$typeId]);
-                Role::findOrCreate($roleName, $guard)->givePermissionTo($permission);
+                // Roles are shared with the seeded database, so reduce them to the test scope inside the transaction.
+                Role::findOrCreate($roleName, $guard)->syncPermissions([$permission]);
             }
             if (!empty($initial[$guard])) {
                 $user->assignRole($initial[$guard]);

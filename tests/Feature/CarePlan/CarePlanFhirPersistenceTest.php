@@ -68,6 +68,25 @@ class CarePlanFhirPersistenceTest extends TestCase
         DB::table('legal_entities')->insert(['id' => 1]);
     }
 
+    public function test_update_completes_partial_schema_with_existing_unique_constraints(): void
+    {
+        $resource = json_decode(file_get_contents(base_path('tests/Fixtures/CarePlan/plan.json')), true, flags: JSON_THROW_ON_ERROR);
+        $repository = app(CarePlanRepository::class);
+        $plan = $repository->storeResource($resource, 1, 1);
+        $expected = $repository->getResource($plan->id);
+
+        Schema::table('care_plan_activities', static function (Blueprint $table): void {
+            $table->dropColumn('scheduled_string');
+        });
+
+        (require database_path('migrations/update/0_1/2026_10_19_081226_complete_care_plan_fhir_storage.php'))->up();
+
+        $this->assertTrue(Schema::hasIndex('care_plans', 'care_plans_entity_person_uuid_unique', 'unique'));
+        $this->assertTrue(Schema::hasIndex('care_plan_activities', 'care_plan_activities_plan_uuid_unique', 'unique'));
+        $this->assertTrue(Schema::hasColumn('care_plan_activities', 'scheduled_string'));
+        $this->assertSame($expected, $repository->getResource($plan->id));
+    }
+
     public function test_full_resources_survive_sql_round_trip_and_repeat_import_without_duplicates(): void
     {
         $planResource = json_decode(file_get_contents(base_path('tests/Fixtures/CarePlan/plan.json')), true, flags: JSON_THROW_ON_ERROR);

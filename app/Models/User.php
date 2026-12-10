@@ -19,6 +19,7 @@ use Database\Factories\UserFactory;
 use Eloquence\Behaviours\HasCamelCasing;
 use Exception;
 use Illuminate\Contracts\Auth\MustVerifyEmail;
+use Illuminate\Database\Eloquent\Attributes\Scope;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -128,7 +129,7 @@ class User extends Authenticatable implements MustVerifyEmail, OAuthenticatable
      */
     public function guardName(): Collection
     {
-        return collect(array_keys((array)config('auth.guards')))->values();
+        return collect(array_keys((array) config('auth.guards')))->values();
     }
 
     public function person(): BelongsTo
@@ -248,7 +249,7 @@ class User extends Authenticatable implements MustVerifyEmail, OAuthenticatable
         return $query
             ->where('uuid', $userUuid)
             ->whereExists(
-                fn (QueryBuilder $q) => $q
+                fn(QueryBuilder $q) => $q
                     ->from('employee_users')
                     ->join('employees', 'employees.id', '=', 'employee_users.employee_id')
                     ->whereColumn('employee_users.user_id', 'users.id')
@@ -304,7 +305,7 @@ class User extends Authenticatable implements MustVerifyEmail, OAuthenticatable
                     // rather than trying to extract them into a reusable query builder instance.
                     ->orWhereHas(
                         'employees',
-                        fn (Builder $q1) => $q1
+                        fn(Builder $q1) => $q1
                             ->where('party_id', $partyId)
                             ->where('legal_entity_id', $legalEntityId)
                             ->whereIn('status', [Status::APPROVED, Status::REORGANIZED])
@@ -314,14 +315,40 @@ class User extends Authenticatable implements MustVerifyEmail, OAuthenticatable
     }
 
     /**
-     * Retrieves the scopes assigned to a specific user.
+     * Scope to the users linked to the active doctors of the legal entity,
+     * directly through employees.user_id or through the employee_users pivot.
+     *
+     * @param  Builder  $query
+     * @param  LegalEntity  $legalEntity
+     * @return Builder
+     */
+    #[Scope]
+    protected function linkedToActiveDoctorsOf(Builder $query, LegalEntity $legalEntity): Builder
+    {
+        $doctors = fn (): Builder => Employee::whereLegalEntityId($legalEntity->id)->doctor()->active($legalEntity);
+
+        return $query->where(
+            fn (Builder $query) => $query
+                ->whereIn('users.id', $doctors()->whereNotNull('employees.user_id')->select('employees.user_id'))
+                ->orWhereIn('users.id', DB::table('employee_users')
+                    ->select('user_id')
+                    ->whereIn('employee_id', $doctors()->select('employees.id')))
+        );
+    }
+
+    /**
+     * Retrieve current role scopes allowed for the selected legal entity type.
      *
      * @return string The concatenated string of user's scopes
      */
     public function getScopes(): string
     {
-        // Collect all permissions (direct + via roles)
-        return $this->getAllPermissions()->pluck('name')->unique()->join(' ');
+        // Scopes saved from an older token must not restore permissions removed from the user's roles.
+        $roleScopes = $this->getPermissionsViaRoles()
+            ->whereIn('guard_name', activeGuards())
+            ->pluck('name');
+
+        return $this->getAllPermissions()->pluck('name')->intersect($roleScopes)->unique()->join(' ');
     }
 
     /**
@@ -362,7 +389,7 @@ class User extends Authenticatable implements MustVerifyEmail, OAuthenticatable
                 }
 
                 return Permission::whereGuardName($guard)
-                    ->whereHas('legalEntityTypes', fn (Builder $query) => $query->where('legal_entity_type_id', $typeId))
+                    ->whereHas('legalEntityTypes', fn(Builder $query) => $query->where('legal_entity_type_id', $typeId))
                     ->pluck('name')
                     ->unique();
             }
@@ -394,10 +421,10 @@ class User extends Authenticatable implements MustVerifyEmail, OAuthenticatable
         $allowedNames = $this->allowedPermissionNamesForCurrentTeam();
 
         if ($allowedNames->isEmpty()) {
-            return $all->where(fn () => false);
+            return $all->where(fn() => false);
         }
 
-        return $all->filter(fn ($perm) => $allowedNames->contains($perm->name))->values();
+        return $all->filter(fn($perm) => $allowedNames->contains($perm->name))->values();
     }
 
     /**
@@ -427,14 +454,14 @@ class User extends Authenticatable implements MustVerifyEmail, OAuthenticatable
 
         if ($encounterClass !== null) {
             $allowedTypes = collect(config('ehealth.encounter.performer_employee_classes'))
-                ->filter(fn (array $classes) => in_array($encounterClass, $classes, true))
+                ->filter(fn(array $classes) => \in_array($encounterClass, $classes, true))
                 ->keys()
                 ->all();
 
             $roles = array_values(
                 array_filter(
                     $roles,
-                    static fn (Role $role) => in_array($role->value, $allowedTypes, true)
+                    static fn(Role $role) => \in_array($role->value, $allowedTypes, true)
                 )
             );
         }
@@ -508,7 +535,7 @@ class User extends Authenticatable implements MustVerifyEmail, OAuthenticatable
             ->where('is_active', true)
             ->whereHas(
                 'healthcareService',
-                fn (Builder $query) => $query
+                fn(Builder $query) => $query
                     ->where('providing_condition', $providingCondition)
                     ->where('is_active', true)
             )
@@ -516,7 +543,7 @@ class User extends Authenticatable implements MustVerifyEmail, OAuthenticatable
             ->all();
 
         return $employees->first(
-            fn (Employee $employee) => in_array($employee->id, $employeeIdsWithMatchingRole, true)
+            fn(Employee $employee) => \in_array($employee->id, $employeeIdsWithMatchingRole, true)
         );
     }
 
@@ -669,13 +696,34 @@ class User extends Authenticatable implements MustVerifyEmail, OAuthenticatable
     public function hasAllowedRole(string|BackedEnum|array $roles, bool $exactMatch = false): bool
     {
         $names = collect(is_array($roles) ? $roles : [$roles])
-            ->map(fn ($role) => $role instanceof BackedEnum ? $role->value : $role);
+            ->map(fn($role) => $role instanceof BackedEnum ? $role->value : $role);
 
         $allowedRoles = $this->allowedRoles;
 
         return $exactMatch
-            ? $names->every(fn ($name) => $allowedRoles->contains($name)) // Return TRUE if user has assigned to ALL of incoming roles
-            : $names->contains(fn ($name) => $allowedRoles->contains($name)); // Return TRUE if user is assigned to at least of the ONE of incoming roles
+            ? $names->every(fn($name) => $allowedRoles->contains($name)) // Return TRUE if user has assigned to ALL of incoming roles
+            : $names->contains(fn($name) => $allowedRoles->contains($name)); // Return TRUE if user is assigned to at least of the ONE of incoming roles
+    }
+
+    /**
+     * Whether the user holds the limited doctor role in the current legal entity.
+     *
+     * @return bool
+     */
+    public function isLimitedDoctor(): bool
+    {
+        return $this->hasRole(Role::DOCTOR_LIMITED);
+    }
+
+    /**
+     * Whether the user acts as a doctor with the DOCTOR role
+     *
+     * @return bool
+     */
+    public function isDoctor(): bool
+    {
+        // A limited doctor can still work when the token grants only part of the role's scopes.
+        return $this->isLimitedDoctor() || $this->hasAllowedRole(Role::DOCTOR);
     }
 
     /**
@@ -688,7 +736,7 @@ class User extends Authenticatable implements MustVerifyEmail, OAuthenticatable
         $roles = [Role::ADMIN, Role::HR, Role::OWNER, Role::PHARMACY_OWNER];
 
         return $this->hasAllowedRole($roles)
-            || $this->hasRole(array_map(static fn (Role $role) => $role->value, $roles));
+            || $this->hasRole(array_map(static fn(Role $role) => $role->value, $roles));
     }
 
     /**
@@ -733,7 +781,7 @@ class User extends Authenticatable implements MustVerifyEmail, OAuthenticatable
             ->all();
 
         return $candidates
-            ->filter(static fn (Employee $employee): bool => in_array($employee->id, $linkedIds, true))
+            ->filter(static fn(Employee $employee): bool => \in_array($employee->id, $linkedIds, true))
             ->values();
     }
 
@@ -745,7 +793,7 @@ class User extends Authenticatable implements MustVerifyEmail, OAuthenticatable
     private function employeesWithAuthorPositions(Collection $employees, array $positions): Collection
     {
         return $employees
-            ->filter(static fn (Employee $employee): bool => in_array(
+            ->filter(static fn(Employee $employee): bool => in_array(
                 (string) $employee->position,
                 $positions,
                 true
@@ -762,22 +810,22 @@ class User extends Authenticatable implements MustVerifyEmail, OAuthenticatable
      */
     protected function getWriterEmployeeCandidates(Role ...$priorityRoles): Collection
     {
-        $roleValues = array_map(static fn (Role $role) => $role->value, $priorityRoles);
+        $roleValues = array_map(static fn(Role $role) => $role->value, $priorityRoles);
 
         $employees = $this->party?->employees()
             ->whereLegalEntityId(legalEntity()->id)
             ->whereStatus(Status::APPROVED)
             ->whereIsActive(true)
             ->where(
-                static fn (Builder $query): Builder => $query->whereNull('end_date')
+                static fn(Builder $query): Builder => $query->whereNull('end_date')
                     ->orWhereDate('end_date', '>', today())
             )
             ->whereIn('employee_type', $roleValues)
             ->get(['id', 'uuid', 'party_id', 'employee_type', 'position', 'division_id'])
-            ->each(fn (Employee $employee) => $employee->setRelation('party', $this->party));
+            ->each(fn(Employee $employee) => $employee->setRelation('party', $this->party));
 
         return ($employees ?? collect())->sortBy(
-            fn (Employee $employee) => array_search($employee->employeeType, $roleValues, true)
+            fn(Employee $employee) => array_search($employee->employeeType, $roleValues, true)
         )->values();
     }
 
@@ -817,12 +865,12 @@ class User extends Authenticatable implements MustVerifyEmail, OAuthenticatable
                 }
 
                 if (is_int($p) || (is_string($p) && ctype_digit($p))) {
-                    $perm = Permission::query()->find((int)$p);
+                    $perm = Permission::query()->find((int) $p);
 
                     return $perm?->name;
                 }
 
-                return (string)$p;
+                return (string) $p;
             })
             ->filter()
             ->unique();
@@ -904,18 +952,18 @@ class User extends Authenticatable implements MustVerifyEmail, OAuthenticatable
         // - Flatten nested arrays, map models to their names, resolve numeric ids to names, remove empties & duplicates
         $incoming = collect($permissions)
             ->flatten()
-            ->map(function ($p) {
+            ->map(function (int|string|Permission $p) {
                 if ($p instanceof Permission) {
                     return $p->name;
                 }
 
-                if (is_int($p) || (is_string($p) && ctype_digit($p))) {
-                    $perm = Permission::find((int)$p);
+                if (\is_int($p) || (\is_string($p) && ctype_digit($p))) {
+                    $perm = Permission::find((int) $p);
 
                     return $perm?->name;
                 }
 
-                return (string)$p;
+                return (string) $p;
             })
             ->filter()
             ->unique();
@@ -974,8 +1022,8 @@ class User extends Authenticatable implements MustVerifyEmail, OAuthenticatable
             ->type
             ->name ?? '';
 
-        $allowedRoles = collect((array)config('ehealth.legal_entity_employee_types.' . $typeName))
-            ->filter(fn ($role) => is_string($role) && $role !== '')
+        $allowedRoles = collect((array) config('ehealth.legal_entity_employee_types.' . $typeName))
+            ->filter(fn($role) => \is_string($role) && $role !== '')
             ->unique()
             ->values();
 
@@ -990,7 +1038,7 @@ class User extends Authenticatable implements MustVerifyEmail, OAuthenticatable
                     return $role->value;
                 }
 
-                return (string)$role;
+                return (string) $role;
             })
             ->filter() // remove empty strings
             ->unique()
@@ -1009,7 +1057,7 @@ class User extends Authenticatable implements MustVerifyEmail, OAuthenticatable
                 'user_id' => $this->getKey(),
                 'team_id' => $teamId,
                 'legal_entity_type' => $typeName,
-                'disallowed_roles' => $disallowed->all()
+                'disallowed_roles' => $disallowed->all(),
             ]);
         }
 

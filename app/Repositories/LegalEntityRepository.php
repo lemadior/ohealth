@@ -4,36 +4,111 @@ declare(strict_types=1);
 
 namespace App\Repositories;
 
-use Throwable;
-use Exception;
 use App\Core\Arr;
-use App\Models\User;
-use App\Enums\Status;
-use App\Models\Client;
-use App\Models\License;
-use App\Enums\User\Role;
-use App\Models\Connection;
-use App\Traits\LogsExceptions;
-use App\Models\LegalEntityType;
-use App\Enums\LegalEntity\States;
-use App\Models\Employee\Employee;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Lang;
-use Illuminate\Support\Facades\Auth;
-use App\Enums\License\Type as LicenseType;
-use Illuminate\Database\Eloquent\Builder;
 use App\Enums\LegalEntity\ConnectionStatus;
-use Illuminate\Database\Eloquent\Collection;
+use App\Enums\LegalEntity\States;
+use App\Enums\License\Type as LicenseType;
+use App\Enums\Status;
+use App\Enums\User\Role;
+use App\Models\Client;
+use App\Models\Connection;
+use App\Models\Employee\Employee;
 use App\Models\LegalEntity as LegalEntityModel;
+use App\Models\LegalEntityType;
+use App\Models\License;
+use App\Models\Role as RoleModel;
+use App\Models\User;
+use App\Traits\LogsExceptions;
+use Exception;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Database\Query\Builder as QueryBuilder;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Lang;
+use Illuminate\Support\Facades\Log;
+use Spatie\Permission\Exceptions\RoleDoesNotExist;
+use Spatie\Permission\PermissionRegistrar;
+use Throwable;
 
 class LegalEntityRepository
 {
     use LogsExceptions;
 
+    protected const array DOCTOR_ROLES = [Role::DOCTOR->value, Role::DOCTOR_LIMITED->value];
+
     public function getById(int $legalEntityId): LegalEntityModel
     {
         return LegalEntityModel::findOrFail($legalEntityId);
+    }
+
+    /**
+     * Replace DOCTOR with DOCTOR_LIMITED for users linked to active doctors (approved or reorganized) in this reorganized legal entity.
+     *
+     * @param LegalEntityModel $legalEntity
+     * @return bool True if any roles were changed, false otherwise.
+     */
+    public function replaceReorganizedDoctorRoles(LegalEntityModel $legalEntity): bool
+    {
+        if (!$legalEntity->isLimitedDoctorRoleAvailable()) {
+            return false;
+        }
+
+        return DB::transaction(function () use ($legalEntity): bool {
+            $assignments = DB::table('model_has_roles')
+                ->where('legal_entity_id', $legalEntity->id)
+                ->where('model_type', new User()->getMorphClass())
+                ->whereIn('model_id', User::linkedToActiveDoctorsOf($legalEntity)->select('users.id'));
+
+            $rolesByGuard = RoleModel::whereIn('name', self::DOCTOR_ROLES)
+                ->whereIn('guard_name', activeGuards())
+                ->availableForLegalEntity($legalEntity->id)
+                ->get()
+                ->groupBy('guard_name');
+
+            $rolesChanged = false;
+
+            foreach ($rolesByGuard as $guard => $roles) {
+                $doctorRoleIds = $roles->where('name', Role::DOCTOR->value)->pluck('id');
+
+                $doctorAssignments = (clone $assignments)->whereIn('role_id', $doctorRoleIds);
+
+                if (!$doctorAssignments->exists()) {
+                    continue;
+                }
+
+                $limitedRoles = $roles->where('name', Role::DOCTOR_LIMITED->value);
+
+                $limitedRole = $limitedRoles->firstWhere('legal_entity_id', $legalEntity->id) ?? $limitedRoles->first();
+
+                if (!$limitedRole) {
+                    throw RoleDoesNotExist::named(Role::DOCTOR_LIMITED->value, $guard);
+                }
+
+                // Add the replacement for the same guard and team before removing the old role.
+                DB::table('model_has_roles')->insertOrIgnoreUsing(
+                    ['role_id', 'model_type', 'model_id', 'legal_entity_id'],
+                    (clone $doctorAssignments)->selectRaw('? as role_id, model_type, model_id, legal_entity_id', [$limitedRole->id])
+                );
+
+                $removed = $doctorAssignments->whereExists(
+                    fn(QueryBuilder $query) => $query->selectRaw('1')
+                        ->from('model_has_roles as replacement')
+                        ->where('replacement.role_id', $limitedRole->id)
+                        ->whereColumn('replacement.model_id', 'model_has_roles.model_id')
+                        ->whereColumn('replacement.model_type', 'model_has_roles.model_type')
+                        ->whereColumn('replacement.legal_entity_id', 'model_has_roles.legal_entity_id')
+                )->delete();
+
+                $rolesChanged = $rolesChanged || $removed > 0;
+            }
+
+            if ($rolesChanged) {
+                DB::afterCommit(fn() => app(PermissionRegistrar::class)->forgetCachedPermissions());
+            }
+
+            return $rolesChanged;
+        });
     }
 
     /**
@@ -42,7 +117,6 @@ class LegalEntityRepository
      * @param  string  $uuid  The legal entity UUID.
      * @param  string  $name  The legal entity name.
      * @param  string|null  $secret  The optional client secret.
-     *
      * @return LegalEntityModel|null The created legal entity, or null when initialization fails.
      */
     public function initLegalEntity(string $uuid, int $type, string $name, ?string $secret = null): ?LegalEntityModel
@@ -116,11 +190,11 @@ class LegalEntityRepository
 
         // Get list of Legal Entities grouped by their name
         $legalEntityList = LegalEntityModel::listByFields(['id', 'uuid', 'status', 'edr', 'beneficiary', 'legal_entity_type_id'])
-            ->when($activeOnly, fn (Builder $query) => $query->active())
-            ->when(!empty($legalEntityIds), fn (Builder $query) => $query->whereIn('id', $legalEntityIds))
+            ->when($activeOnly, fn(Builder $query) => $query->active())
+            ->when(!empty($legalEntityIds), fn(Builder $query) => $query->whereIn('id', $legalEntityIds))
             ->get()
-            ->groupBy(fn (LegalEntityModel $item) => data_get($item, 'edr.name') ?: (data_get($item, 'edr.public_name') ?? $item->beneficiary ?? $item->uuid))
-            ->map(fn (Collection $group) => $group->each->makeHidden(['edr'])) // Hide unnecessary fields
+            ->groupBy(fn(LegalEntityModel $item) => data_get($item, 'edr.name') ?: (data_get($item, 'edr.public_name') ?? $item->beneficiary ?? $item->uuid))
+            ->map(fn(Collection $group) => $group->each->makeHidden(['edr'])) // Hide unnecessary fields
             ->toArray();
 
         $result = [];
@@ -271,7 +345,7 @@ class LegalEntityRepository
     /**
      * Reset this LegalEntity's sync flags, or remove unseen connections when the sync is complete.
      */
-    public function setConnectionSyncStatus(LegalEntityModel $legalEntity, bool $isSynced=true): bool
+    public function setConnectionSyncStatus(LegalEntityModel $legalEntity, bool $isSynced = true): bool
     {
         try {
             DB::transaction(function () use ($legalEntity, $isSynced) {
@@ -294,21 +368,18 @@ class LegalEntityRepository
      * Synchronize connections from eHealth with the local database.
      *
      * @param  array  $connections  Array of connection data from eHealth API.
-     *                               Each entry must contain:
-     *                               - uuid: Connection UUID
-     *                               - client_uuid: Client UUID
-     *                               - consumer_uuid: Consumer UUID
-     *                               - redirect_uri: Redirect URI
-     *                               - secret: Optional secret
-     *                               - ehealth_inserted_at: Timestamp from eHealth
-     *                               - ehealth_updated_at: Timestamp from eHealth
-     *
+     *                              Each entry must contain:
+     *                              - uuid: Connection UUID
+     *                              - client_uuid: Client UUID
+     *                              - consumer_uuid: Consumer UUID
+     *                              - redirect_uri: Redirect URI
+     *                              - secret: Optional secret
+     *                              - ehealth_inserted_at: Timestamp from eHealth
+     *                              - ehealth_updated_at: Timestamp from eHealth
      * @param  LegalEntityModel|null  $legalEntity  Optional LegalEntity instance. Defaults to the current legal entity.
      * @param  ConnectionStatus|null  $status  Optional local status to persist for these connections.
-     *
-     * @return bool  Returns true if synchronization was successful, false otherwise.
-     *
-     * @throws Exception  If a database error occurs during synchronization.
+     * @return bool Returns true if synchronization was successful, false otherwise.
+     * @throws Exception If a database error occurs during synchronization.
      */
     public function syncConnections(array $connections, ?LegalEntityModel $legalEntity = null, ?ConnectionStatus $status = null): bool
     {
@@ -353,12 +424,12 @@ class LegalEntityRepository
                     // (you cannot insert a connection row with a client_uuid value unless a clients row with that exact uuid already exists)
                     collect($connectionsData)
                         ->unique('client_uuid')
-                        ->each(fn (array $data) => Client::firstOrCreate(
+                        ->each(fn(array $data) => Client::firstOrCreate(
                             ['uuid' => $data['client_uuid']],
                             ['legal_entity_id' => $data['legal_entity_id']]
                         ));
 
-                    foreach (collect($connectionsData)->groupBy(fn (array $data) => isset($data['secret'])) as $hasSecret => $rows) {
+                    foreach (collect($connectionsData)->groupBy(fn(array $data) => isset($data['secret'])) as $hasSecret => $rows) {
                         $legalEntity->connections()->upsert(
                             $rows->all(),
                             ['uuid', 'legal_entity_id'], // unique keys
@@ -380,12 +451,11 @@ class LegalEntityRepository
      * Synchronize a single client's data from eHealth with the local database.
      *
      * @param  array  $clientData  Client data from eHealth API. Must contain:
-     *                              - uuid: Client UUID
-     *                              - client_type_name: Client type name
-     *                              - legal_entity_type_uuid: Client type UUID
-     *                              Additional fields are passed directly to the Client model.
-     *
-     * @return Client|null  Returns the synchronized Client instance, or null if synchronization failed.
+     *                             - uuid: Client UUID
+     *                             - client_type_name: Client type name
+     *                             - legal_entity_type_uuid: Client type UUID
+     *                             Additional fields are passed directly to the Client model.
+     * @return Client|null Returns the synchronized Client instance, or null if synchronization failed.
      */
     public function syncClient(array $clientData): ?Client
     {
@@ -416,10 +486,8 @@ class LegalEntityRepository
      *
      * @param  Connection  $connection  The connection instance to update.
      * @param  string  $redirectUri  The new redirect URI to set for the connection.
-     *
-     * @return bool  Returns true if the update was successful, false otherwise.
-     *
-     * @throws Exception  If a database error occurs during the update process.
+     * @return bool Returns true if the update was successful, false otherwise.
+     * @throws Exception If a database error occurs during the update process.
      */
     public function syncRedirectUri(Connection $connection, string $redirectUri): bool
     {
@@ -441,10 +509,8 @@ class LegalEntityRepository
      *
      * @param  Connection  $connection  The connection instance to update.
      * @param  string  $secret  The new client_secret to set for the connection.
-     *
-     * @return bool  Returns true if the update was successful, false otherwise.
-     *
-     * @throws Exception  If a database error occurs during the update process.
+     * @return bool Returns true if the update was successful, false otherwise.
+     * @throws Exception If a database error occurs during the update process.
      */
     public function syncConnectionSecret(Connection $connection, string $secret): bool
     {
@@ -467,10 +533,8 @@ class LegalEntityRepository
      * Synchronize the Connection's status for a given connection when delete
      *
      * @param  Connection  $connection  The connection instance to update.
-     *
-     * @return bool  Returns true if the update was successful, false otherwise.
-     *
-     * @throws Exception  If a database error occurs during the update process.
+     * @return bool Returns true if the update was successful, false otherwise.
+     * @throws Exception If a database error occurs during the update process.
      */
     public function syncConnectionDelete(Connection $connection): bool
     {
@@ -492,7 +556,6 @@ class LegalEntityRepository
      *
      * @param  LegalEntityModel  $legalEntity  The legal entity to update.
      * @param  string  $secret  The new client secret.
-     *
      * @return void
      */
     public function updateLegalEntitySecret(LegalEntityModel $legalEntity, string $secret): void

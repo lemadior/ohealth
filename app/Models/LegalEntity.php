@@ -4,34 +4,34 @@ declare(strict_types=1);
 
 namespace App\Models;
 
+use App\Casts\LegalEntityAccreditationCast;
+use App\Casts\LegalEntityArchiveCast;
+use App\Enums\JobStatus;
 use App\Enums\Status;
 use App\Enums\User\Role;
-use App\Enums\JobStatus;
-use App\Models\Relations\Phone;
-use App\Models\Relations\Address;
-use App\Models\Employee\Employee;
-use App\Casts\LegalEntityArchiveCast;
-use Illuminate\Database\Eloquent\Model;
-use Database\Factories\LegalEntityFactory;
-use Illuminate\Database\Eloquent\Factories\HasFactory;
-use App\Models\Employee\EmployeeRequest;
-use Eloquence\Behaviours\HasCamelCasing;
 use App\Models\Contracts\ContractRequest;
-use Illuminate\Database\Eloquent\Builder;
-use App\Casts\LegalEntityAccreditationCast;
+use App\Models\Employee\Employee;
+use App\Models\Employee\EmployeeRequest;
+use App\Models\Relations\Address;
+use App\Models\Relations\Phone;
+use Database\Factories\LegalEntityFactory;
+use Eloquence\Behaviours\HasCamelCasing;
 use Illuminate\Database\Eloquent\Attributes\Scope;
-use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
-use Illuminate\Database\Eloquent\Relations\MorphMany;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOneThrough;
+use Illuminate\Database\Eloquent\Relations\MorphMany;
 use Illuminate\Support\Facades\Schema;
 use Override;
 
 class LegalEntity extends Model
 {
+    use HasCamelCasing;
     /** @use HasFactory<LegalEntityFactory> */
     use HasFactory;
-    use HasCamelCasing;
 
     public const string TYPE_MSP = 'MSP';
     public const string TYPE_MSP_LIMITED = 'MSP_LIMITED';
@@ -136,7 +136,7 @@ class LegalEntity extends Model
      */
     protected array $routeBindingCache = [];
 
-    public null|object $owner;
+    public ?object $owner;
 
     public function employees(): HasMany
     {
@@ -180,7 +180,7 @@ class LegalEntity extends Model
 
     public function contracts(): HasMany
     {
-        return $this->hasMany(\App\Models\Contracts\Contract::class, 'legal_entity_id');
+        return $this->hasMany(Contracts\Contract::class, 'legal_entity_id');
     }
 
     public function contractRequests(): HasMany
@@ -295,6 +295,24 @@ class LegalEntity extends Model
     }
 
     /**
+     * Determine whether DOCTOR_LIMITED is available for this legal entity.
+     *
+     * The legal entity must have the REORGANIZED status.
+     * Its configured role list must include DOCTOR_LIMITED.
+     *
+     * @return bool
+     */
+    public function isLimitedDoctorRoleAvailable(): bool
+    {
+        return $this->isReorganized()
+            && \in_array(
+                Role::DOCTOR_LIMITED->value,
+                config('ehealth.legal_entity_employee_types.' . $this->type?->name, []),
+                true,
+            );
+    }
+
+    /**
      * Pharmacy legal entities dispense e-prescriptions; they do not issue referrals.
      */
     public function isPharmacy(): bool
@@ -389,7 +407,7 @@ class LegalEntity extends Model
      */
     public function isSyncBlocked(string $entityType = '', array $dependencies = []): bool
     {
-        $isResumable = static fn (JobStatus|string|null $status): bool => \in_array($status, [
+        $isResumable = static fn(JobStatus|string|null $status): bool => \in_array($status, [
             JobStatus::PAUSED, JobStatus::PAUSED->value, JobStatus::FAILED, JobStatus::FAILED->value
         ], true);
 
@@ -427,7 +445,7 @@ class LegalEntity extends Model
     #[Override]
     public function resolveRouteBinding($value, $field = null): ?Model
     {
-        $key = $value.'|'.($field ?? $this->getRouteKeyName());
+        $key = $value . '|' . ($field ?? $this->getRouteKeyName());
 
         if (!array_key_exists($key, $this->routeBindingCache)) {
             $this->routeBindingCache[$key] = parent::resolveRouteBinding($value, $field);
@@ -437,14 +455,21 @@ class LegalEntity extends Model
     }
 
     /**
-     * Invalidate cached mapping for legal_entity_id -> legal_entity_type_id
-     * immediately after the type changes, so permission scoping updates at once.
+     * Invalidate the effective client type and permissions when the type or status changes.
      */
     protected static function booted(): void
     {
         static::updated(function (LegalEntity $entity): void {
             if ($entity->wasChanged('legal_entity_type_id') || $entity->wasChanged('status')) {
-                cache()->forget('le_type:' . $entity->getKey());
+                $cache = cache()->memo();
+
+                $entityId = $entity->getKey();
+
+                $cache->forget("le_type:$entityId");
+
+                foreach (activeGuards() as $guard) {
+                    $cache->forget("allowed_permissions:$entityId:$guard");
+                }
             }
         });
     }
